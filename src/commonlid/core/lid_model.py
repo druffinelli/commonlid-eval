@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar
+from multiprocessing import Pool
 
 from iso639 import Lang
 from iso639.exceptions import DeprecatedLanguageValue, InvalidLanguageValue
@@ -13,6 +14,20 @@ from iso639.exceptions import DeprecatedLanguageValue, InvalidLanguageValue
 from commonlid.cost.rate_cards import RateCard
 from commonlid.cost.usage import Range, Usage
 from commonlid.preprocess import conform_langcode, openlid_normer_clean_line
+
+
+# one model per worker process, loaded once when the worker starts.
+_worker_model = None
+
+
+def _init_worker(model_cls: type) -> None:
+    global _worker_model
+    _worker_model = model_cls()
+    _worker_model.load()
+
+
+def _predict_chunk(texts: list[str]) -> list:
+    return list(_worker_model._predict_batch(texts))
 
 
 class _RawUnset:
@@ -113,7 +128,7 @@ class LIDModel(ABC):
         """Return an ISO 639-3 code (or ``None`` for undetermined) per input text."""
         return [p.iso639_3 for p in self.predict_scored(texts)]
 
-    def predict_scored(self, texts: Sequence[str]) -> list[LIDPrediction]:
+    def predict_scored(self, texts: Sequence[str], num_workers: int = 1) -> list[LIDPrediction]:
         """Return a :class:`LIDPrediction` per input text.
 
         ``score`` is whatever confidence the backend reported, or ``None``
@@ -122,14 +137,37 @@ class LIDModel(ABC):
         it as a per-model quantity rather than a cross-model one. A score is
         kept even when the raw code fails to conform, because it still says
         the model was confident about something unmappable.
+        
+        With ``num_workers > 1``, the backend runs in that many processes, each
+        with its own copy of the model; preprocessing and label conversion
+        stay in this process.
         """
-        if not self._loaded:
-            self.load()
+        # if not self._loaded:
+        #     self.load()
+        # if self.requires_preprocessing:
+        #     prepared = [openlid_normer_clean_line(t) for t in texts]
+        # else:
+        #     prepared = list(texts)
+        # return [self._as_prediction(raw) for raw in self._predict_batch(prepared)]
+
         if self.requires_preprocessing:
             prepared = [openlid_normer_clean_line(t) for t in texts]
         else:
             prepared = list(texts)
-        return [self._as_prediction(raw) for raw in self._predict_batch(prepared)]
+
+        if num_workers == 1:
+            if not self._loaded:
+                self.load()
+            raw = self._predict_batch(prepared)
+        else:
+            # workers load their own models, so this process doesn't need one;
+            # more chunks than workers, so slow chunks don't leave others idle
+            size = max(1, len(prepared) // (num_workers * 4))
+            chunks = [prepared[i : i + size] for i in range(0, len(prepared), size)]
+            with Pool(num_workers, initializer=_init_worker, initargs=(type(self),)) as pool:
+                raw = [r for chunk_raw in pool.imap(_predict_chunk, chunks) for r in chunk_raw]
+
+        return [self._as_prediction(r) for r in raw]
 
     @classmethod
     def _as_prediction(cls, raw: str | LIDPrediction | None) -> LIDPrediction:
