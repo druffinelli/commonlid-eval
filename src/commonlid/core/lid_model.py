@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar
-from multiprocessing import Pool
+from multiprocessing.pool import Pool
 
 from iso639 import Lang
 from iso639.exceptions import DeprecatedLanguageValue, InvalidLanguageValue
@@ -128,7 +128,10 @@ class LIDModel(ABC):
         """Return an ISO 639-3 code (or ``None`` for undetermined) per input text."""
         return [p.iso639_3 for p in self.predict_scored(texts)]
 
-    def predict_scored(self, texts: Sequence[str], num_workers: int = 1) -> list[LIDPrediction]:
+    def predict_scored(self, 
+                       texts: Sequence[str], 
+                       num_workers: int = 1,
+                       pool: Pool | None = None) -> list[LIDPrediction]:
         """Return a :class:`LIDPrediction` per input text.
 
         ``score`` is whatever confidence the backend reported, or ``None``
@@ -142,32 +145,30 @@ class LIDModel(ABC):
         with its own copy of the model; preprocessing and label conversion
         stay in this process.
         """
-        # if not self._loaded:
-        #     self.load()
-        # if self.requires_preprocessing:
-        #     prepared = [openlid_normer_clean_line(t) for t in texts]
-        # else:
-        #     prepared = list(texts)
-        # return [self._as_prediction(raw) for raw in self._predict_batch(prepared)]
-
         if self.requires_preprocessing:
             prepared = [openlid_normer_clean_line(t) for t in texts]
         else:
             prepared = list(texts)
 
-        if num_workers == 1:
+        if pool is None and num_workers == 1:
             if not self._loaded:
                 self.load()
             raw = self._predict_batch(prepared)
         else:
-            # workers load their own models, so this process doesn't need one;
-            # more chunks than workers, so slow chunks don't leave others idle
+            # input pool is reused across calls, so workers load model only once
             size = max(1, len(prepared) // (num_workers * 4))
             chunks = [prepared[i : i + size] for i in range(0, len(prepared), size)]
-            with Pool(num_workers, initializer=_init_worker, initargs=(type(self),)) as pool:
+            if pool is not None:
                 raw = [r for chunk_raw in pool.imap(_predict_chunk, chunks) for r in chunk_raw]
-
+            else:
+                with Pool(num_workers, initializer=_init_worker, initargs=(type(self),)) as p:
+                    raw = [r for chunk_raw in p.imap(_predict_chunk, chunks) for r in chunk_raw]
         return [self._as_prediction(r) for r in raw]
+
+    def make_worker_pool(self, num_workers: int) -> Pool:
+        """A pool of num_workers processes, each with its own copy of this model, for
+        predict_scored(pool=...): reusing it avoids loading the model on every call."""
+        return Pool(num_workers, initializer=_init_worker, initargs=(type(self),))
 
     @classmethod
     def _as_prediction(cls, raw: str | LIDPrediction | None) -> LIDPrediction:
